@@ -1058,15 +1058,24 @@ async def bridge_report(request: Request):
         exit_reason = body.get("reason") or None
         # Phase-1: trust explicit force-close reasons from the bridge (max_hold, profit_lock,
         # manager_close, trail). Only fall back to SL/TP-distance heuristic when no reason was sent.
-        _force_reasons = {"max_hold", "profit_lock", "manager_close", "trail"}
+        # Plan B P1-6 (2026-07): safer fallback — if the trade closed with
+        # POSITIVE PnL we never call it an "sl_hit" (which would incorrectly
+        # trigger the instrument cooldown). We use pnl-sign first, then
+        # SL/TP-distance only as a tiebreaker on non-positive PnL trades.
+        _force_reasons = {"max_hold", "profit_lock", "manager_close", "trail", "break_even_exit", "trailing_stop"}
         if not exit_reason and exit_price is not None:
-            isl = tr.get("initial_sl")
-            itp = tr.get("initial_tp")
-            if isl is not None and itp is not None:
-                # Compare proximity to original SL vs TP using relative distance.
-                d_sl = abs(exit_price - float(isl))
-                d_tp = abs(exit_price - float(itp))
-                exit_reason = "tp_hit" if d_tp < d_sl else "sl_hit"
+            _pnl_val = body.get("pnl")
+            if _pnl_val is not None and float(_pnl_val) > 0:
+                # Winner without an explicit reason is a manager close, not an SL.
+                exit_reason = "manager_close"
+            else:
+                isl = tr.get("initial_sl")
+                itp = tr.get("initial_tp")
+                if isl is not None and itp is not None:
+                    # Compare proximity to original SL vs TP using relative distance.
+                    d_sl = abs(exit_price - float(isl))
+                    d_tp = abs(exit_price - float(itp))
+                    exit_reason = "tp_hit" if d_tp < d_sl else "sl_hit"
         await db.trades.update_one({"_id": tr["_id"]}, {"$set": {
             "status": "closed",
             "exit_price": exit_price,
@@ -2691,12 +2700,12 @@ async def _scan_and_persist(bots: List[dict]) -> int:
             # 2026-06-22 audit (P0) — SL-CLUSTER COOLDOWN.
             # Week of Jun 15-19: $194.79 of losses came from 16 same-(pair, direction)
             # loss clusters (e.g. XAU 7× buys all SL, XAG 4× sells all SL). The bot
-            # kept reloading the same losing idea minutes after each stop. New rule:
-            # if there are ≥ 2 SL_HIT trades on the same (pair, side) within the last
-            # 90 minutes, pause that (pair, side) for 120 minutes. Eliminates the
-            # cluster pattern without reducing trade frequency on any working setup
-            # (other directions/symbols continue to fire normally).
-            sl_cluster_since = (now_utc() - timedelta(minutes=90)).isoformat()
+            # kept reloading the same losing idea minutes after each stop.
+            # Plan B P0-7 (2026-07): tuned from "2 SL / 90m → 120m lockout" to
+            # "3 SL / 60m → 45m lockout" so a bad idea still gets locked out
+            # (3 SLs = clear evidence) but the previous config was starving
+            # active pairs of any recovery attempts for 2h at a time.
+            sl_cluster_since = (now_utc() - timedelta(minutes=60)).isoformat()
             sl_recent_count = await db.trades.count_documents({
                 "user_id": bot["user_id"],
                 "pair": pair,
@@ -2704,16 +2713,16 @@ async def _scan_and_persist(bots: List[dict]) -> int:
                 "exit_reason": "sl_hit",
                 "closed_at": {"$gte": sl_cluster_since},
             })
-            if sl_recent_count >= 2:
-                # Inside the 120-min lockout window (90 min lookback + 30 min margin)?
-                # Compute when the 2nd-most-recent SL hit was; lockout active for 120 min after it.
+            if sl_recent_count >= 3:
+                # Inside the 45-min lockout window (60 min lookback + 45 min hold)?
+                # Compute when the 3rd-most-recent SL hit was; lockout active for 45 min after it.
                 recent_sls = await db.trades.find(
                     {"user_id": bot["user_id"], "pair": pair, "side": sig.side,
                      "exit_reason": "sl_hit",
-                     "closed_at": {"$gte": (now_utc() - timedelta(minutes=120)).isoformat()}},
+                     "closed_at": {"$gte": (now_utc() - timedelta(minutes=45)).isoformat()}},
                     {"_id": 0, "closed_at": 1},
-                ).sort("closed_at", -1).limit(3).to_list(3)
-                if len(recent_sls) >= 2:
+                ).sort("closed_at", -1).limit(4).to_list(4)
+                if len(recent_sls) >= 3:
                     await db.bots.update_one({"_id": bot["_id"]}, {"$set": {
                         "last_scan_at": now_iso(),
                         "last_scan_result": f"sl_cluster_lockout:{pair}:{sig.side}:{sl_recent_count}sl",
@@ -2783,12 +2792,25 @@ async def _scan_and_persist(bots: List[dict]) -> int:
                         [max(1, len([x for x in _atr_arr[-50:] if x > 0]) // 2) - 1]
                         if any(x > 0 for x in _atr_arr[-50:]) else _atr_now)
             atr_ratio = (_atr_now / _atr_med) if _atr_med > 0 else 1.0
+            # Plan B P1-3 (2026-07): feed recent win-rate into adaptive_lot so
+            # the streak_mult (0.7×/1.0×/1.10×) actually engages instead of
+            # being pinned at 1.0. Reads last 20 closed trades for this user;
+            # falls back to None (neutral 1.0×) when history < 5.
+            _wr_docs = await db.trades.find(
+                {"user_id": bot["user_id"], "status": "closed", "pnl": {"$ne": None}},
+                {"_id": 0, "pnl": 1},
+            ).sort("closed_at", -1).limit(20).to_list(20)
+            if len(_wr_docs) >= 5:
+                _wins = sum(1 for _t in _wr_docs if float(_t.get("pnl") or 0) > 0)
+                _recent_wr = _wins / len(_wr_docs)
+            else:
+                _recent_wr = None
             sizing = adaptive_lot(
                 equity_usd=equity, base_risk_pct=float(bot["risk_per_trade"]),
                 sl_distance=sl_dist, pair=bot["pair"],
                 session=sig.session, mode=sig.mode,
                 confidence=sig.confidence, drawdown_pct=dd_pct,
-                atr_ratio=atr_ratio, recent_win_rate=None,
+                atr_ratio=atr_ratio, recent_win_rate=_recent_wr,
             )
             lot = sizing["lot"]
             # 2026-06-22 audit (P1): TIME-OF-DAY soft size-down.

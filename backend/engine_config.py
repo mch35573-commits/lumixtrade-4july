@@ -39,8 +39,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "spread": 10,
         "entry_confirmation": 15,
     },
-    "min_score": 70,                     # global threshold (per-symbol override allowed)
-    "near_miss_lower": 65,               # log scores in [near_miss_lower, min_score) as near-misses
+    "min_score": 65,                     # global threshold (per-symbol override allowed) — Plan B P0-3 (was 70)
+    "near_miss_lower": 60,               # log scores in [near_miss_lower, min_score) as near-misses
     "adx_threshold": 25.0,               # ADX > this → award the 15 points
     "vwap_max_distance_atr": 1.5,        # price within 1.5×ATR of VWAP earns the 10 points
 
@@ -55,7 +55,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "london":   {"start": 8,  "end": 16},     # 08:00 - 15:59 UTC
         "new_york": {"start": 13, "end": 21},     # 13:00 - 20:59 UTC
     },
-    "metals_blocked_sessions": ["asia"],          # XAU/XAG cannot trade these sessions
+    "metals_blocked_sessions": [],                # Plan B P0-5: metals may trade all sessions (was ["asia"])
 
     # ───── FEATURE 4: Daily-Bias Filter ─────
     "daily_bias_enabled": True,
@@ -177,11 +177,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "M15": {"enabled": True,  "weight": 15, "min_strength_adx": 25.0, "min_ema_angle_bps": 0.2},
         },
         # Weighted-alignment threshold (0-100). Below this → reject.
-        # Default 60 means "≥60 % of enabled timeframe weight must agree".
-        "min_alignment_pct": 60,
+        # Plan B P0-1: relaxed 60 → 45 ("any 2 of 4 TFs" is realistic; 60 was
+        # unreachable when ADX ≥ 22 on H1 is required simultaneously).
+        "min_alignment_pct": 45,
         # Strong-disagreement gate: if D1 AND M15 are BOTH decisive (direction
         # ≠ flat and ADX ≥ min_strength) but point opposite ways → reject.
-        "htf_ltf_disagreement_reject": True,
+        # Plan B P0-2: disabled by default (D1↔M15 disagreement is normal on
+        # trend-continuation pullbacks; the alignment %-gate already filters
+        # counter-trend garbage). Admins can re-enable via UI.
+        "htf_ltf_disagreement_reject": False,
         # Optional momentum-agreement gate: require ADX rising and EMA21 sloping
         # the right way on at least N timeframes.
         "require_momentum_agreement": False,
@@ -194,7 +198,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Default OFF — opt-in via the admin endpoint to preserve current behavior.
     # See adaptive_tp.py for the full evaluation chain.
     "adaptive_tp": {
-        "enabled": False,
+        "enabled": True,   # Plan B P1-1 (was False)
         # First strategy that returns a valid TP price wins. Available:
         # "static_rr", "atr", "swing", "sr", "structure".
         "priority": ["structure", "swing", "sr", "atr", "static_rr"],
@@ -247,7 +251,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Default OFF — opt-in to preserve existing strategy_v2 SL behavior.
     # See adaptive_sl.py for the full evaluation chain.
     "adaptive_sl": {
-        "enabled": False,
+        "enabled": True,   # Plan B P1-2 (was False)
         "priority": ["structure", "swing", "atr"],
         "atr_multiplier": 1.5,
         "swing_lookback": 50,
@@ -275,13 +279,13 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         },
         # Break-even — bridge moves SL to entry once X RR is reached.
         "break_even": {
-            "enabled": False,
+            "enabled": True,   # Plan B P1-2 (was False)
             "activate_at_rr": 1.0,
             "lock_pips_atr": 0.10,           # SL parked at entry + lock_pips_atr × ATR (profit side)
         },
         # Trailing stop — bridge trails SL at Y × ATR once Z × RR is reached.
         "trailing": {
-            "enabled": False,
+            "enabled": True,   # Plan B P1-2 (was False)
             "activate_at_rr": 1.5,
             "trail_distance_atr": 1.0,
         },
@@ -298,12 +302,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # H4/D1 history warm-up window. New floors target ≈20–25 trades/day across
     # the basket while keeping the structural filters (HTF, ATR band, cooldowns)
     # intact.
+    #
+    # Plan B P0-3 (2026-07): further relaxed after audit showed metals@75 with
+    # spread-factor unreachable (see quality_score.py fix) produced <2 sig/day.
+    # Metals 75→68 · majors 75→65 · USDCAD 72→62 targets 8–15 sig/day basket-wide.
     "symbol_overrides": {
-        "XAUUSD": {"min_score": 75, "cooldown_min": 60},
-        "XAGUSD": {"min_score": 75, "cooldown_min": 60},
-        "EURUSD": {"min_score": 75, "cooldown_min": 45},
-        "GBPUSD": {"min_score": 75, "cooldown_min": 45},
-        "USDCAD": {"min_score": 72, "cooldown_min": 30},
+        "XAUUSD": {"min_score": 68, "cooldown_min": 60},
+        "XAGUSD": {"min_score": 68, "cooldown_min": 60},
+        "EURUSD": {"min_score": 65, "cooldown_min": 45},
+        "GBPUSD": {"min_score": 65, "cooldown_min": 45},
+        "USDCAD": {"min_score": 62, "cooldown_min": 30},
     },
 }
 

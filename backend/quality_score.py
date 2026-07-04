@@ -216,7 +216,11 @@ def score_trade(
     w_entry = int(w.get("entry_confirmation", 15))
     # h4_trend is added conditionally (warm-up); entry_confirmation is added when
     # the caller provided a Phase-2 score, otherwise excluded from denominator.
-    available = w_h1 + w_adx + w_vwap + w_sr + w_atr + w_spread
+    # Plan B P0-4 (2026-07): spread is ALSO added conditionally — when
+    # spread_at_fill is unknown at signal-gen time, its 10-pt weight was being
+    # counted in the denominator but could never be awarded, capping the
+    # achievable score at 90/100 and making metals@75/majors@75 near-unreachable.
+    available = w_h1 + w_adx + w_vwap + w_sr + w_atr
 
     # 1. H4 trend — UNKNOWN when history < 60 bars (excluded from total + denominator)
     h4_short = len(candles_h4) < 60
@@ -286,9 +290,14 @@ def score_trade(
         else:
             b.reasons.append(f"ATR ratio {ratio:.2f} out of band [{lo}, {hi}]")
 
-    # 7. Spread vs SL distance
+    # 7. Spread vs SL distance — Plan B P0-4: only counts toward the score
+    # denominator when the caller actually has live spread info. Signal-gen
+    # time passes None (bridge fill hasn't happened yet); the factor is
+    # excluded, restoring a reachable 100-point ceiling. When the score is
+    # re-run post-fill with a real spread, the factor slots back in.
     sl_dist = abs(signal_entry - signal_sl) if (signal_entry and signal_sl) else 0.0
     if spread_at_fill is not None and sl_dist > 0:
+        available += w_spread
         pct = (spread_at_fill / sl_dist) * 100.0
         # Award full points if spread is < 15% of SL distance (tight).
         if pct < 15.0:
@@ -297,8 +306,9 @@ def score_trade(
         else:
             b.reasons.append(f"Spread {pct:.1f}% of SL too wide")
     else:
-        # No live spread info — be neutral (no points, no penalty) and note it.
-        b.reasons.append("Spread unknown — neutral")
+        # No live spread info — factor excluded from denominator (no phantom cap).
+        b.missing_history["spread"] = True
+        b.reasons.append("Spread unknown — excluded from denominator")
 
     # ───── Phase-2 (2026-01): Entry-Confirmation factor (0-w_entry) ─────
     # Caller passes the 0-20 score from the entry_quality engine. Linear scale
